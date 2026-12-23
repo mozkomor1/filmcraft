@@ -9,8 +9,12 @@ use super::monitor::Which;
 use super::{monitor_time, monitor_view};
 use crate::FilmcraftApp;
 
-/// What one notch of the wheel over the zoom bar zooms by, as one with Alt held does over the ruler.
-const ZOOM_PER_NOTCH: f64 = 1.4;
+/// What one notch of the wheel over the zoom bar zooms by: Premiere's scrollbar wheel is far finer than
+/// the ruler's Alt+wheel zoom (50 notches there barely move the thumb), so this stays near 1.
+const ZOOM_PER_NOTCH: f64 = 1.005;
+
+/// How many notches a Shift+wheel turn over the zoom bar counts as.
+const SHIFT_ZOOM_NOTCHES: f64 = 5.0;
 
 /// A part of a monitor that takes the wheel.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -84,7 +88,7 @@ impl egui::Plugin for MonitorWheel {
             }
             let Some(p) = pointer else { return true };
             let Some(region) = self.regions.iter().find(|r| r.viewport == viewport && r.rect.contains(p)) else { return true };
-            if ctx.layer_id_at(p) != Some(region.layer) || (shift && region.zone == Zone::ZoomBar) {
+            if ctx.layer_id_at(p) != Some(region.layer) {
                 return true;
             }
             // Some devices deliver Shift + a vertical wheel as a horizontal delta.
@@ -103,10 +107,23 @@ impl egui::Plugin for MonitorWheel {
                 _ if shift => &mut turned.many,
                 _ => &mut turned.frames,
             };
+            let notches = if region.zone == Zone::ZoomBar && shift { notches * SHIFT_ZOOM_NOTCHES as f32 } else { notches };
             *total += f64::from(notches);
             false
         });
         ctx.input_mut(|i| i.raw.events = events);
+    }
+}
+
+/// The rect the access tree last presented for `key`: the painted bounds of the element named `key`, one
+/// pass stale (a zone claimed from it takes effect next pass either way). `None` outside the main window
+/// or before the first presented frame.
+pub(super) fn keyed_bounds(ctx: &egui::Context, key: &str) -> Option<Rect> {
+    use craft::ui::runtime::windows::WindowHost;
+    let tree = WindowHost::of(ctx).access_tree_view(egui::ViewportId::ROOT)?;
+    match tree.find_key(key).as_slice() {
+        [one] => tree.bounds_of(*one).filter(|r| r.is_finite() && r.width() > 0.0 && r.height() > 0.0),
+        _ => None,
     }
 }
 
@@ -126,7 +143,8 @@ pub(super) fn claim(app: &FilmcraftApp, ui: &egui::Ui, which: Which, zone: Zone,
 }
 
 /// Steps the playhead of `which` by the wheel turned over its ruler or timecode: a frame a notch, or with Shift the
-/// frames Step Forward Many takes. Toward the user is forward, as the wheel scrolls time in the Timeline.
+/// frames Step Forward Many takes. Away from the user is forward (wheel up steps to the next frame), as in Premiere.
+/// With the scrub-audio setting on, the step also plays its scrub grain, as a drag scrub does.
 pub(super) fn step(app: &mut FilmcraftApp, ctx: &egui::Context, which: Which) {
     let (one, many) = {
         let plugin = ctx.plugin_or_default::<MonitorWheel>();
@@ -135,7 +153,7 @@ pub(super) fn step(app: &mut FilmcraftApp, ctx: &egui::Context, which: Which) {
         // A trackpad turns parts of a notch: what is short of a frame waits for the rest.
         (take_whole(&mut turned.frames), take_whole(&mut turned.many))
     };
-    let frames = -(one.saturating_add(many.saturating_mul(app.session.prefs.playback.step_many_frames as i64)));
+    let frames = one.saturating_add(many.saturating_mul(app.session.prefs.playback.step_many_frames as i64));
     if frames == 0 {
         return;
     }
@@ -151,7 +169,9 @@ pub(super) fn step(app: &mut FilmcraftApp, ctx: &egui::Context, which: Which) {
     if rate.frame_duration() == Tick::ZERO {
         return;
     }
-    monitor_time::seek(app, which, rate.tick_of(rate.frame_at(time).saturating_add(frames).max(0)));
+    let target = rate.tick_of(rate.frame_at(time).saturating_add(frames).max(0));
+    monitor_time::seek(app, which, target);
+    app.wheel_scrub_grain(which, target, ctx.input(|i| i.time));
     ctx.request_repaint();
 }
 
@@ -166,7 +186,7 @@ pub(super) fn zoom(app: &mut FilmcraftApp, ctx: &egui::Context, which: Which, st
     let playhead = (strip.time - strip.origin).seconds() / span;
     let least = f64::from(width) / (TimeView::MAX_ZOOM * span);
     let view = monitor_view::view_mut(app, which);
-    view.time_zoom = zoomed(view.time_zoom, ZOOM_PER_NOTCH.powf(notches.clamp(-20.0, 20.0)), playhead, least);
+    view.time_zoom = zoomed(view.time_zoom, ZOOM_PER_NOTCH.powf(notches.clamp(-500.0, 500.0)), playhead, least);
     ctx.request_repaint();
 }
 

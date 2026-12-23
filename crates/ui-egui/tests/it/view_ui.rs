@@ -246,27 +246,57 @@ fn the_wheel_steps_and_zooms_the_monitor_under_the_pointer() {
             let (start, shown) = (times(&mut d), zoom(&mut d));
             let frame = rate.frame_at(start[at]);
             let now = |d: &mut Driver| rate.frame_at(times(d)[at]) - frame;
-            wheel(&mut d, &id, -40.0, Modifiers::NONE);
+            wheel(&mut d, &id, 40.0, Modifiers::NONE);
             assert_eq!(now(&mut d), 1, "{id}: a notch is a frame");
-            wheel(&mut d, &id, -20.0, Modifiers::NONE);
+            wheel(&mut d, &id, 20.0, Modifiers::NONE);
             assert_eq!(now(&mut d), 1, "{id}: half a notch waits");
-            wheel(&mut d, &id, -20.0, Modifiers::NONE);
+            wheel(&mut d, &id, 20.0, Modifiers::NONE);
             assert_eq!(now(&mut d), 2, "{id}: for its other half");
-            wheel(&mut d, &id, -40.0, Modifiers::SHIFT);
+            wheel(&mut d, &id, 40.0, Modifiers::SHIFT);
             assert_eq!(now(&mut d), 2 + many, "{id}: Shift steps many frames");
-            wheel(&mut d, &id, 80.0, Modifiers::NONE);
+            wheel(&mut d, &id, -80.0, Modifiers::NONE);
             assert_eq!(now(&mut d), many, "{id}: and back");
             assert_eq!(times(&mut d)[1 - at], start[1 - at], "{id}: the other monitor stays");
             assert_eq!(zoom(&mut d), shown, "{id}: the strip keeps its zoom");
         }
         let (bar, before) = (format!("{monitor}.zoomBar.track"), times(&mut d));
-        wheel(&mut d, &bar, 80.0, Modifiers::NONE);
+        wheel(&mut d, &bar, 4000.0, Modifiers::NONE);
         let shown = zoom(&mut d);
         assert!(num(&shown[1]) - num(&shown[0]) < 0.9, "{bar}: zoomed in: {shown}");
-        wheel(&mut d, &bar, -400.0, Modifiers::NONE);
+        wheel(&mut d, &bar, -4000.0, Modifiers::NONE);
         assert!(zoom(&mut d).is_null(), "{bar}: back out to the whole strip");
+        wheel(&mut d, &bar, 40.0, Modifiers::SHIFT);
+        assert!(!zoom(&mut d).is_null(), "{bar}: Shift+wheel zooms too");
+        wheel(&mut d, &bar, -40.0, Modifiers::SHIFT);
+        assert!(zoom(&mut d).is_null(), "{bar}: Shift+wheel back out to the whole strip");
         assert_eq!(times(&mut d), before, "{bar}: the playheads stay");
     }
+}
+
+/// #6531: the gap between the ruler and the zoom bar scrubs like the ruler: only the painted track zooms.
+#[test]
+fn wheel_in_the_gap_between_ruler_and_zoom_bar_steps_the_playhead() {
+    let mut d = Driver::demo();
+    d.exec("playhead.set", json!({"seconds": 2}));
+    d.frames(3);
+    let bar = d.rect("program.zoomBar.track");
+    let ruler = d.rect("program.scrubBar");
+    let before = d.app().session.playhead();
+    let zoom_before = d.ok("ui.inspect", json!({}))["ui"]["program"]["time_zoom"].clone();
+    let gap = egui::pos2((bar[0] + bar[2] / 2.0) as f32, (((ruler[1] + ruler[3]) + bar[1]) / 2.0) as f32);
+    d.harness.input_mut().events.push(egui::Event::PointerMoved(gap));
+    d.frames(1);
+    d.harness.input_mut().events.push(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, 80.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: egui::Modifiers::NONE,
+    });
+    d.frames(5);
+    let rate = d.app().session.sequence_rate();
+    assert_eq!(rate.frame_at(d.app().session.playhead()) - rate.frame_at(before), 2, "the gap steps like the ruler");
+    assert_eq!(d.ok("ui.inspect", json!({}))["ui"]["program"]["time_zoom"], zoom_before, "the gap does not zoom");
 }
 
 #[test]
