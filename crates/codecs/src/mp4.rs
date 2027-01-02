@@ -577,10 +577,13 @@ impl VideoSamples for Mp4Video<'_> {
     }
     fn sample_at(&self, t: i64) -> Option<usize> {
         let track = &self.src.file.tracks[self.track];
-        let Some(order) = &self.src.video_cut_order else { return track.sample_at_presentation_time(t) };
+        self.sample_at_pts(t.saturating_sub(track.edit_offset))
+    }
+    fn sample_at_pts(&self, pts: i64) -> Option<usize> {
+        let track = &self.src.file.tracks[self.track];
+        let Some(order) = &self.src.video_cut_order else { return track.sample_at_pts(pts) };
         // as the track's own lookup, over the samples the file holds: the last presented at or
-        // before `t`, else the first
-        let pts = t.saturating_sub(track.edit_offset);
+        // before `pts`, else the first
         let k = order.partition_point(|&i| track.samples.get(i).is_some_and(|s| s.pts <= pts));
         order.get(k.saturating_sub(1)).copied()
     }

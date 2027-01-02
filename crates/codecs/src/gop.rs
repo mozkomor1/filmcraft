@@ -119,6 +119,12 @@ pub trait VideoSamples: Sync {
     fn sync_before(&self, i: usize) -> usize;
     /// The sample presented at `t` (track units), if any.
     fn sample_at(&self, t: i64) -> Option<usize>;
+    /// The sample whose raw (unshifted) presentation timestamp corresponds to `pts` (track units).
+    /// Containers whose [`sample_at`](Self::sample_at) applies an edit offset override this so
+    /// decoder-reported raw PTS values are resolved without shifting again.
+    fn sample_at_pts(&self, pts: i64) -> Option<usize> {
+        self.sample_at(pts)
+    }
     fn read(&self, i: usize) -> crate::Result<Vec<u8>>;
     /// Bytes sample `i` holds, from the index and without reading it. Implementations that know
     /// it should say so: the random-access search checks a candidate against its byte budget
@@ -1109,30 +1115,45 @@ impl GopCache {
         let prior_dropped = st.dropped_start.filter(|&start| start <= decode_start(s, i));
         let pass = DecodePass { sample: i, want_pts, late_before, drop_before, draft, force_start: None };
         let (taken, dropped_start) = self.decode_until_pass(st, s, pass)?;
+        let pass_start = st.start;
+        let mut best: Option<Taken> = None;
+        let merge = |best: &mut Option<Taken>, t: Option<Taken>| {
+            if let Some(t) = t
+                && best.as_ref().is_none_or(|b| t.pts > b.pts)
+            {
+                *best = Some(t);
+            }
+        };
         if let Some(t) = taken {
-            return Ok(t);
+            if t.pts == want_pts {
+                return Ok(t);
+            }
+            best = Some(t);
         }
         // A damaged or quirky stream might not emit `want_pts` itself, so the nearest picture
         // before it was dropped in this run (or an earlier cancelled catch-up pass): replay from
         // the suppressed picture's GOP with full readback, widening to a prior dropped GOP only
-        // if that still produces no fallback.
+        // if that still leaves a better fallback unrecovered.
         let mut tried = None;
         if let Some(start) = dropped_start {
             tried = Some(start);
             st.next = usize::MAX;
             let (fallback, _) = self.decode_until_pass(st, s, DecodePass { drop_before: None, force_start: Some(start), ..pass })?;
             if let Some(t) = fallback {
-                return Ok(t);
+                if t.pts == want_pts {
+                    return Ok(t);
+                }
+                merge(&mut best, Some(t));
             }
         }
-        if let Some(prior) = prior_dropped.filter(|&p| tried.is_none_or(|t| p < t)) {
+        if let Some(prior) = prior_dropped.filter(|&p| tried.is_none_or(|t| p < t))
+            && (best.is_none() || drop_before.is_some() || prior < pass_start)
+        {
             st.next = usize::MAX;
             let (fallback, _) = self.decode_until_pass(st, s, DecodePass { drop_before: None, force_start: Some(prior), ..pass })?;
-            if let Some(t) = fallback {
-                return Ok(t);
-            }
+            merge(&mut best, fallback);
         }
-        Err(CodecError::Decode("frame not produced".into()))
+        best.ok_or_else(|| CodecError::Decode("frame not produced".into()))
     }
 
     /// One pass of [`Self::decode_until`]; returns the taken frame (if any) and the sync sample
@@ -1202,7 +1223,7 @@ impl GopCache {
             let out = timed(|| decoder.decode(&data, s.pts(k)))?;
             if let Some(p) = decoder.take_dropped_pts() {
                 st.out_max = st.out_max.max(p);
-                let sync = s.sample_at(p).map_or_else(|| decode_start(s, k), |idx| decode_start(s, idx));
+                let sync = s.sample_at_pts(p).map_or_else(|| decode_start(s, k), |idx| decode_start(s, idx));
                 st.dropped_start = Some(st.dropped_start.map_or(sync, |prev| prev.max(sync)));
             }
             st.next += 1;
@@ -1220,7 +1241,7 @@ impl GopCache {
                     let out = timed(|| d.flush());
                     if let Some(p) = d.take_dropped_pts() {
                         st.out_max = st.out_max.max(p);
-                        let sync = s.sample_at(p).map_or_else(|| decode_start(s, i), |idx| decode_start(s, idx));
+                        let sync = s.sample_at_pts(p).map_or_else(|| decode_start(s, i), |idx| decode_start(s, idx));
                         st.dropped_start = Some(st.dropped_start.map_or(sync, |prev| prev.max(sync)));
                     }
                     out

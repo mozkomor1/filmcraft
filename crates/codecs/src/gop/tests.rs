@@ -1875,3 +1875,190 @@ fn drop_output_before_skips_readbacks_tracks_out_max_on_cancel_and_falls_back_on
     // replay of GOP 500..510 (excluding omitted 505) = 13; replaying from 0 would read >500.
     assert_eq!(recovery_reads, 13, "recovery replayed only the suppressed GOP (500..509)");
 }
+
+#[test]
+fn restart_after_dropped_pass_replays_prior_gop_instead_of_returning_cached_fallback() {
+    use std::sync::atomic::AtomicBool;
+
+    struct Dec {
+        drop_before: Option<i64>,
+        dropped_max: Option<i64>,
+        reads: Arc<AtomicUsize>,
+        omit_pts: i64,
+        cancel_at: (i64, Arc<AtomicBool>),
+    }
+
+    impl VideoDecoder for Dec {
+        fn decode(&mut self, _sample: &[u8], pts: i64) -> crate::Result<Vec<crate::video::DecodedFrame>> {
+            if pts == self.cancel_at.0 {
+                self.cancel_at.1.store(true, Ordering::Relaxed);
+            }
+            if pts == self.omit_pts {
+                return Ok(Vec::new());
+            }
+            if self.drop_before.is_some_and(|cut| pts < cut) {
+                self.dropped_max = Some(self.dropped_max.map_or(pts, |m| m.max(pts)));
+                return Ok(Vec::new());
+            }
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            Ok(vec![picture((pts, false))])
+        }
+        fn flush(&mut self) -> Vec<crate::video::DecodedFrame> {
+            Vec::new()
+        }
+        fn reset(&mut self) {
+            self.dropped_max = None;
+        }
+        fn name(&self) -> &str {
+            "restart-drop-read"
+        }
+        fn set_drop_output_before(&mut self, pts: Option<i64>) {
+            self.drop_before = pts;
+        }
+        fn take_dropped_pts(&mut self) -> Option<i64> {
+            self.dropped_max.take()
+        }
+    }
+
+    struct Src {
+        reads: Arc<AtomicUsize>,
+        cancel: Arc<AtomicBool>,
+    }
+
+    impl VideoSamples for Src {
+        fn count(&self) -> usize {
+            13
+        }
+        fn pts(&self, i: usize) -> i64 {
+            i as i64 * 1000
+        }
+        fn sync_before(&self, i: usize) -> usize {
+            (i / 10) * 10
+        }
+        fn sample_at(&self, t: i64) -> Option<usize> {
+            let i = (t / 1000) as usize;
+            (i < self.count()).then_some(i)
+        }
+        fn read(&self, i: usize) -> crate::Result<Vec<u8>> {
+            Ok((i as u32).to_le_bytes().to_vec())
+        }
+        fn make_decoder(&self) -> crate::Result<Box<dyn VideoDecoder>> {
+            Ok(Box::new(Dec { drop_before: None, dropped_max: None, reads: self.reads.clone(), omit_pts: 10_000, cancel_at: (11_000, self.cancel.clone()) }))
+        }
+    }
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let s = Src { reads: Default::default(), cancel: cancel.clone() };
+    let c = GopCache::new(None);
+    // 1. Cache frame 0 (GOP 0: 0..10, sync 0).
+    assert_eq!(index_of(&c.frame(&s, 0).unwrap()), 0);
+    // 2. Catch-up decode suppresses frames 1..=9, omits frame 10 (GOP 1: 10..12+, sync 10),
+    //    and cancels right after decoding frame 11.
+    let err = filmcraft_media::cancel::with_cancel(&cancel, || c.frame_late(&s, 12_000, Some(11_000)));
+    assert!(matches!(err, Err(CodecError::Cancelled)));
+    // 3. Normal request for omitted frame 10 restarts at sync 10 (clearing dropped_start);
+    //    it must replay from saved prior_dropped (0) to recover frame 9 rather than returning cached frame 0.
+    cancel.store(false, Ordering::Relaxed);
+    let f = c.frame(&s, 10_000).unwrap();
+    assert_eq!(index_of(&f), 9, "must replay from prior_dropped GOP to recover frame 9, not return cached frame 0");
+}
+
+#[test]
+fn dropped_pts_recovery_uses_raw_sample_pts_domain() {
+    struct Dec {
+        drop_before: Option<i64>,
+        dropped_max: Option<i64>,
+        reads: Arc<AtomicUsize>,
+        omit_pts: i64,
+    }
+
+    impl VideoDecoder for Dec {
+        fn decode(&mut self, _sample: &[u8], pts: i64) -> crate::Result<Vec<crate::video::DecodedFrame>> {
+            if pts == self.omit_pts {
+                return Ok(Vec::new());
+            }
+            if self.drop_before.is_some_and(|cut| pts < cut) {
+                self.dropped_max = Some(self.dropped_max.map_or(pts, |m| m.max(pts)));
+                return Ok(Vec::new());
+            }
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            Ok(vec![picture((pts, false))])
+        }
+        fn flush(&mut self) -> Vec<crate::video::DecodedFrame> {
+            Vec::new()
+        }
+        fn reset(&mut self) {
+            self.dropped_max = None;
+        }
+        fn name(&self) -> &str {
+            "edit-offset-read"
+        }
+        fn set_drop_output_before(&mut self, pts: Option<i64>) {
+            self.drop_before = pts;
+        }
+        fn take_dropped_pts(&mut self) -> Option<i64> {
+            self.dropped_max.take()
+        }
+    }
+
+    struct EditOffsetSamples {
+        count: usize,
+        gop: usize,
+        edit_offset: i64,
+        omit_pts: i64,
+        reads: Arc<AtomicUsize>,
+    }
+
+    impl VideoSamples for EditOffsetSamples {
+        fn count(&self) -> usize {
+            self.count
+        }
+        fn pts(&self, i: usize) -> i64 {
+            i as i64 * 1000
+        }
+        fn sync_before(&self, i: usize) -> usize {
+            (i / self.gop) * self.gop
+        }
+        fn sample_at(&self, t: i64) -> Option<usize> {
+            self.sample_at_pts(t.saturating_sub(self.edit_offset))
+        }
+        fn sample_at_pts(&self, pts: i64) -> Option<usize> {
+            if self.count == 0 {
+                return None;
+            }
+            if pts < 0 {
+                return Some(0);
+            }
+            let i = (pts / 1000) as usize;
+            Some(i.min(self.count - 1))
+        }
+        fn read(&self, i: usize) -> crate::Result<Vec<u8>> {
+            Ok((i as u32).to_le_bytes().to_vec())
+        }
+        fn make_decoder(&self) -> crate::Result<Box<dyn VideoDecoder>> {
+            Ok(Box::new(Dec { drop_before: None, dropped_max: None, reads: self.reads.clone(), omit_pts: self.omit_pts }))
+        }
+    }
+
+    // Negative edit_offset (-10_000): shifting raw PTS 19_000 by -(-10_000) lands in GOP 20
+    // instead of GOP 10, so recovery misses frame 19 and returns cached frame 10.
+    let s_neg = EditOffsetSamples { count: 30, gop: 10, edit_offset: -10_000, omit_pts: 20_000, reads: Default::default() };
+    let c_neg = GopCache::new(None);
+    assert_eq!(index_of(&c_neg.frame(&s_neg, 0).unwrap()), 10);
+    let f_neg = c_neg.frame_late(&s_neg, 10_000, Some(20_000)).unwrap();
+    assert_eq!(index_of(&f_neg), 19, "negative edit_offset must not shift dropped raw PTS into a later GOP");
+
+    // Positive edit_offset (+10_000): shifting raw PTS 24_000 by -10_000 lands in GOP 10
+    // instead of GOP 20, widening recovery replay unnecessarily.
+    let s_pos = EditOffsetSamples { count: 30, gop: 10, edit_offset: 10_000, omit_pts: 25_000, reads: Default::default() };
+    let c_pos = GopCache::new(None);
+    for idx in 0..20 {
+        let _ = c_pos.frame(&s_pos, 10_000 + idx as i64 * 1000).unwrap();
+    }
+    let reads_before = s_pos.reads.load(Ordering::Relaxed);
+    let f_pos = c_pos.frame_late(&s_pos, 35_000, Some(25_000)).unwrap();
+    assert_eq!(index_of(&f_pos), 24);
+    let recovery_reads = s_pos.reads.load(Ordering::Relaxed) - reads_before;
+    // 4 reads after omitted 25 (26..=29) + 9 reads replaying GOP 20..30 excluding 25 = 13.
+    assert_eq!(recovery_reads, 13, "positive edit_offset must not widen recovery replay to an earlier GOP");
+}
