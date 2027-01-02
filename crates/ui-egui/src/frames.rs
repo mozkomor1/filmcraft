@@ -2719,11 +2719,9 @@ mod tests {
     fn request_scrub_thumb_replaces_only_queued_scrub_jobs_for_same_slot() {
         use super::{FrameKey, FrameServer};
         use std::sync::Arc;
-        use std::sync::atomic::Ordering;
 
         let s = filmcraft_engine::Session::default();
         let server = FrameServer::new(s.media.clone(), s.services.clone(), s.previews.clone(), 0);
-        server.shared.stop.store(true, Ordering::Relaxed);
         let p = Arc::new(filmcraft_project::Project::new("Frames"));
         let resting = FrameKey { target: Target::Item(ItemId(1)), frame: 5, size: 160, revision: 0, draft: false };
         let scrub_a = FrameKey { target: Target::Item(ItemId(1)), frame: 10, size: 160, revision: 0, draft: false };
@@ -2829,6 +2827,7 @@ mod tests {
             project: project.clone(),
             prio,
             view: 0,
+            scrub_thumb: false,
         };
         let older = FrameKey { revision: 4, ..key };
         assert!(superseded(key, 2, &job(older, 2, false)));
