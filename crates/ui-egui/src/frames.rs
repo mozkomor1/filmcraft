@@ -1493,7 +1493,7 @@ impl FrameServer {
         // reverse scrub must supersede the seek we just moved away from.
         let mut q = self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
         if self.shared.stop.load(Ordering::Relaxed) {
-            return;
+            return false;
         }
         let mut running = self.shared.in_flight.lock().unwrap_or_else(PoisonError::into_inner);
         if scrub_thumb {
@@ -1558,92 +1558,7 @@ impl FrameServer {
         drop(running);
         if let Some(pos) = q.iter().position(|j| j.key == key) {
             if !warm {
-                if q[pos].strip.is_some()
-                    && let Some(orig) = q.remove(pos)
-                    && let Some(strip) = orig.strip
-                {
-                    // Split the claimed head sample out of the speculative strip so the caller's
-                    // frame is not cancellable by `pause_warm()` while the remaining strip stays
-                    // warm and cancellable at its original priority.
-                    let rest_start = orig.strip_at + 1;
-                    let orig_prio = orig.prio;
-                    if let Some(res) = &orig.warm_reserve {
-                        res.release(strip.per_sample_est);
-                    }
-                    if rest_start < strip.samples.len() {
-                        let (rk, rt, rs) = strip.samples[rest_start];
-                        q.push_back(Job {
-                            key: rk,
-                            queued: orig.queued,
-                            cancel: Arc::new(AtomicBool::new(false)),
-                            prefetch: false,
-                            catch_up: None,
-                            time: rt,
-                            scale: rs,
-                            project: orig.project.clone(),
-                            prio: orig_prio,
-                            view: 0,
-                            scrub_thumb: false,
-                            warm: Arc::new(AtomicBool::new(true)),
-                            warm_reserve: orig.warm_reserve.clone(),
-                            strip: Some(strip),
-                            strip_at: rest_start,
-                        });
-                    }
-                    let promoted = Job {
-                        key,
-                        queued: orig.queued,
-                        cancel: orig.cancel,
-                        prefetch: orig.prefetch && prefetch,
-                        catch_up: match (orig.catch_up, catch_up) {
-                            (Some(a), Some(b)) => Some(a.min(b)),
-                            (a, b) => a.or(b),
-                        },
-                        time,
-                        scale,
-                        project: project.clone(),
-                        prio: orig_prio.min(prio),
-                        view,
-                        scrub_thumb,
-                        warm: Arc::new(AtomicBool::new(false)),
-                        warm_reserve: None,
-                        strip: None,
-                        strip_at: 0,
-                    };
-                    let was_background = background_work(orig_prio, key.target);
-                    let now_background = is_background(&promoted);
-                    q.push_back(promoted);
-                    if was_background && !now_background {
-                        self.shared.cv.notify_one();
-                    }
-                } else {
-                    let j = &mut q[pos];
-                    let was_warm_only = j.warm.swap(false, Ordering::Relaxed) && !j.scrub_thumb;
-                    j.warm_reserve = None;
-                    if scrub_thumb {
-                        if was_warm_only {
-                            j.scrub_thumb = true;
-                            j.view = view;
-                        } else {
-                            share(&mut j.view);
-                        }
-                    } else {
-                        j.scrub_thumb = false;
-                        share(&mut j.view);
-                    }
-                    let was_background = is_background(j);
-                    j.prio = j.prio.min(prio);
-                    if was_background && !is_background(j) {
-                        // A monitor can promote a queued thumbnail while other workers sleep.
-                        self.shared.cv.notify_one();
-                    }
-                    j.prefetch &= prefetch;
-                    // the playhead only moves on: the newest (smallest) margin
-                    j.catch_up = match (j.catch_up, catch_up) {
-                        (Some(a), Some(b)) => Some(a.min(b)),
-                        (a, b) => a.or(b),
-                    };
-                }
+                self.promote_queued_job_locked(&mut q, pos, &request, catch_up);
             }
             if scrub_thumb {
                 self.prune_queued_scrub_thumbs_locked(&mut q, key.target, key.size, view, Some(key));
@@ -1695,6 +1610,101 @@ impl FrameServer {
         drop(q);
         self.shared.cv.notify_one();
         true
+    }
+
+    fn promote_queued_job_locked(&self, q: &mut VecDeque<Job>, pos: usize, request: &FrameRequest<'_>, catch_up: Option<Tick>) {
+        let FrameRequest { key, time, scale, project, priority: prio, prefetch, view, scrub_thumb, .. } = *request;
+        let share = |v: &mut u32| {
+            if *v != view {
+                *v = SHARED_VIEW;
+            }
+        };
+        if q[pos].strip.is_some()
+            && let Some(orig) = q.remove(pos)
+            && let Some(strip) = orig.strip
+        {
+            // Split the claimed head sample out of the speculative strip so the caller's
+            // frame is not cancellable by `pause_warm()` while the remaining strip stays
+            // warm and cancellable at its original priority.
+            let rest_start = orig.strip_at + 1;
+            let orig_prio = orig.prio;
+            if let Some(res) = &orig.warm_reserve {
+                res.release(strip.per_sample_est);
+            }
+            if rest_start < strip.samples.len() {
+                let (rk, rt, rs) = strip.samples[rest_start];
+                q.push_back(Job {
+                    key: rk,
+                    queued: orig.queued,
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    prefetch: false,
+                    catch_up: None,
+                    time: rt,
+                    scale: rs,
+                    project: orig.project.clone(),
+                    prio: orig_prio,
+                    view: 0,
+                    scrub_thumb: false,
+                    warm: Arc::new(AtomicBool::new(true)),
+                    warm_reserve: orig.warm_reserve.clone(),
+                    strip: Some(strip),
+                    strip_at: rest_start,
+                });
+            }
+            let promoted = Job {
+                key,
+                queued: orig.queued,
+                cancel: orig.cancel,
+                prefetch: orig.prefetch && prefetch,
+                catch_up: match (orig.catch_up, catch_up) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                },
+                time,
+                scale,
+                project: project.clone(),
+                prio: orig_prio.min(prio),
+                view,
+                scrub_thumb,
+                warm: Arc::new(AtomicBool::new(false)),
+                warm_reserve: None,
+                strip: None,
+                strip_at: 0,
+            };
+            let was_background = background_work(orig_prio, key.target);
+            let now_background = is_background(&promoted);
+            q.push_back(promoted);
+            if was_background && !now_background {
+                self.shared.cv.notify_one();
+            }
+        } else {
+            let j = &mut q[pos];
+            let was_warm_only = j.warm.swap(false, Ordering::Relaxed) && !j.scrub_thumb;
+            j.warm_reserve = None;
+            if scrub_thumb {
+                if was_warm_only {
+                    j.scrub_thumb = true;
+                    j.view = view;
+                } else {
+                    share(&mut j.view);
+                }
+            } else {
+                j.scrub_thumb = false;
+                share(&mut j.view);
+            }
+            let was_background = is_background(j);
+            j.prio = j.prio.min(prio);
+            if was_background && !is_background(j) {
+                // A monitor can promote a queued thumbnail while other workers sleep.
+                self.shared.cv.notify_one();
+            }
+            j.prefetch &= prefetch;
+            // the playhead only moves on: the newest (smallest) margin
+            j.catch_up = match (j.catch_up, catch_up) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+        }
     }
 
     /// Playback scheduling for the monitor showing `key` (the frame due now): request it first,
@@ -3796,6 +3806,10 @@ mod tests {
             prio,
             view: 0,
             scrub_thumb: false,
+            warm: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            warm_reserve: None,
+            strip: None,
+            strip_at: 0,
         };
         let older = FrameKey { revision: 4, ..key };
         assert!(superseded(key, 2, &job(older, 2, false)));
